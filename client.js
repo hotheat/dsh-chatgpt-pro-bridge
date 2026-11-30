@@ -37,34 +37,15 @@ window.__ModuleLoader__.load({
       return item.workspaceId;
     }
 
-    async function startSession(ctx, workspaceId, prompt) {
-      const current = ctx.uiSession.adapter.current;
-      const before = currentSession(ctx);
-      return new Promise((resolve, reject) => {
-        let unsubscribe = () => {};
-        let timer;
-        let settled = false;
-        function finish(error, key) {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          unsubscribe();
-          if (error) reject(error);
-          else resolve(key);
-        }
-        function changed() {
-          const key = currentSession(ctx);
-          if (typeof key === 'string' && key !== '' && key !== before) finish(null, key);
-        }
-        unsubscribe = current.subscribe(changed);
-        timer = setTimeout(() => finish(new Error('等待新会话超时，请重试。')), 15_000);
-        try {
-          Promise.resolve(ctx.uiWorkspace.startSession(workspaceId, { prompt, whenDraftExists: 'replace' })).catch(finish);
-          changed();
-        } catch (error) {
-          finish(error);
-        }
-      });
+    async function connectWorkspaceSession(ctx, workspaceId) {
+      if (typeof ctx.uiWorkspace?.connectWorkspace !== 'function') {
+        throw new Error('当前 DSH 版本不支持 connectWorkspace');
+      }
+      const session = await ctx.uiWorkspace.connectWorkspace(workspaceId);
+      if (typeof session !== 'string' || !session) {
+        throw new Error('创建会话失败：DSH 未返回有效会话 ID');
+      }
+      return session;
     }
 
     function contextOf(ctx) {
@@ -108,11 +89,12 @@ window.__ModuleLoader__.load({
             try {
               if (message.type === 'cg:new-session') {
                 if (typeof message.project !== 'string' || typeof message.workspace !== 'string') throw new Error('项目和工作区不能为空');
-                const session = await startSession(ctx, workspaceFor(ctx, message.workspace), '');
+                const session = await connectWorkspaceSession(ctx, workspaceFor(ctx, message.workspace));
                 await request('/api/chatgpt-bridge/bind', {
                   method: 'POST', headers: { 'content-type': 'application/json' },
                   body: JSON.stringify({ session, project: message.project }),
                 });
+                await ctx.uiWorkspace.openSession(session);
                 result = { ok: true, session };
               } else {
                 if (typeof message.session !== 'string' || !message.session) throw new Error('会话不能为空');

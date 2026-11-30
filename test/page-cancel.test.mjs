@@ -110,6 +110,120 @@ test('the client posts session snapshot titles and reposts when the session list
   assert.equal(messages[1].workspaces[0].sessions[0].title, '新标题')
 })
 
+function clientFixture({ currentKey = 'live', workspaces = [{ workspaceId: 'ws-1', path: '/repo/agent-server', sessionIds: [] }], connectWorkspace, openSession, fetchImpl } = {}) {
+  const clientSource = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  const posted = []
+  const effects = []
+  const listeners = new Map()
+  const contentWindow = { postMessage: (message) => posted.push(message) }
+  const frame = { current: { contentWindow } }
+  let plugin, panel
+  const react = {
+    createElement() {}, useRef: () => frame, useSyncExternalStore: (_, getSnapshot) => getSnapshot(),
+    useCallback: (callback) => callback, useEffect: (effect) => effects.push(effect),
+  }
+  const origin = 'http://127.0.0.1'
+  const window = {
+    __ModuleLoader__: { load: ({ factory }) => { plugin = factory(() => react) } },
+    location: { origin },
+    addEventListener: (type, listener) => listeners.set(type, listener),
+    removeEventListener() {},
+  }
+  runInContext(clientSource, createContext({ window, fetch: fetchImpl }))
+  const services = {
+    sessions: { list: { getSnapshot: () => ({ byId: {}, projectionsBySession: {} }), subscribe() {} } },
+    workspaces: { list: { getSnapshot: () => ({ items: workspaces }), subscribe() {} } },
+  }
+  plugin.apply({
+    get: (name) => services[name],
+    uiSession: { adapter: { current: { getSnapshot: () => ({ key: currentKey }), subscribe: () => () => {} } } },
+    uiWorkspace: { connectWorkspace, openSession, startSession() { throw new Error('startSession must not be called') } },
+    slots: { register: (slot, component) => { if (slot.name === 'main') panel = component } },
+  })
+  panel()
+  effects.forEach((effect) => effect())
+  posted.length = 0
+  return {
+    posted,
+    send: (data) => listeners.get('message')({ origin, source: contentWindow, data }),
+  }
+}
+
+test('cg:new-session runs connectWorkspace -> bind -> openSession even when reusing current session', async () => {
+  const steps = []
+  const client = clientFixture({
+    currentKey: 'session-reused',
+    connectWorkspace: async (wid) => {
+      steps.push(['connect', wid])
+      return 'session-reused'
+    },
+    openSession: (id) => {
+      steps.push(['open', id])
+    },
+    fetchImpl: async (url, options) => {
+      steps.push(['bind', url, JSON.parse(options.body)])
+      return { ok: true, json: async () => ({ session: 'session-reused', project: 'agent-server' }) }
+    },
+  })
+
+  await client.send({ type: 'cg:new-session', requestId: 'req-1', project: 'agent-server', workspace: '/repo/agent-server/' })
+
+  assert.deepEqual(steps, [
+    ['connect', 'ws-1'],
+    ['bind', '/api/chatgpt-bridge/bind', { session: 'session-reused', project: 'agent-server' }],
+    ['open', 'session-reused'],
+  ])
+  assert.deepEqual(structuredClone(client.posted), [
+    { type: 'cg:result', requestId: 'req-1', ok: true, session: 'session-reused' },
+  ])
+})
+
+test('cg:new-session does not openSession when bind fails', async () => {
+  const steps = []
+  const client = clientFixture({
+    connectWorkspace: async (wid) => {
+      steps.push(['connect', wid])
+      return 'session-new'
+    },
+    openSession: (id) => {
+      steps.push(['open', id])
+    },
+    fetchImpl: async () => {
+      steps.push(['bind'])
+      return { ok: false, status: 400, json: async () => ({ error: '绑定失败' }) }
+    },
+  })
+
+  await client.send({ type: 'cg:new-session', requestId: 'req-2', project: 'agent-server', workspace: '/repo/agent-server' })
+
+  assert.deepEqual(steps, [['connect', 'ws-1'], ['bind']])
+  assert.deepEqual(structuredClone(client.posted), [
+    { type: 'cg:result', requestId: 'req-2', ok: false, error: '绑定失败' },
+  ])
+})
+
+test('cg:new-session reports error without binding or opening when connectWorkspace fails', async () => {
+  const steps = []
+  const client = clientFixture({
+    connectWorkspace: async () => {
+      steps.push(['connect'])
+      throw new Error('workspace unavailable')
+    },
+    openSession: () => { steps.push(['open']) },
+    fetchImpl: async () => {
+      steps.push(['bind'])
+      return { ok: true, json: async () => ({}) }
+    },
+  })
+
+  await client.send({ type: 'cg:new-session', requestId: 'req-3', project: 'agent-server', workspace: '/repo/agent-server' })
+
+  assert.deepEqual(steps, [['connect']])
+  assert.deepEqual(structuredClone(client.posted), [
+    { type: 'cg:result', requestId: 'req-3', ok: false, error: 'workspace unavailable' },
+  ])
+})
+
 test('the live stop control refreshes the ledger to 已取消 and shows the idle action', async () => {
   const page = await pageFixture(true)
   assert.match(page.app.innerHTML, /class="lock-band"[^]*data-act="stop">停止<\/button>/)
