@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import test from 'node:test'
 
-import { createDriver, resolveBrowserExecutable, waitForComposer } from '../driver.js'
+import { waitForComposer } from '../chatgpt-page.js'
+import { createDriver, resolveBrowserExecutable } from '../driver.js'
 
 const TESTING_APP = 'Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'
 const SYSTEM_CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'

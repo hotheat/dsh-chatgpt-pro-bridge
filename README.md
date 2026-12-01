@@ -108,7 +108,11 @@ npm install
 npm test
 ```
 
-`index.js` adapts DSH tools and HTTP routes to `projects.js` (pure project transitions), `files.js` (read-only root and file access), and `delegation.js` (reply completion and shared browser ownership). `driver.js` supplies browser detection and CDP/Playwright operations. `npm test` (`node --test test/`) checks these modules and the registered plugin entry points with a fake browser.
+`index.js` registers the DSH tools, slash commands, and HTTP/MCP routes.
+It delegates project state, the delegation queue, and the MCP call ledger to `bridge-runtime.js`.
+`driver.js` manages the Chrome process and CDP connection, and `chatgpt-page.js` handles ChatGPT page interaction and reply completion.
+`files.js` handles read-only root registration, file reads, and search.
+`npm test` checks these modules and the plugin entry points with a fake browser.
 
 To uninstall from DSH:
 

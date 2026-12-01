@@ -107,7 +107,11 @@ npm install
 npm test
 ```
 
-模块划分：`index.js` 负责适配 DSH 工具与 HTTP 路由，`projects.js` 负责纯项目状态迁移，`files.js` 负责只读根目录与文件读取/搜索，`delegation.js` 负责回答完成判定与浏览器占有权，`driver.js` 负责浏览器探测与 CDP/Playwright 操作。`npm test`（`node --test test/`）使用假浏览器覆盖上述模块与插件入口。
+`index.js` 注册 DSH 工具、斜杠命令和 HTTP/MCP 路由。
+项目状态、委托队列和 MCP 调用记录由 `bridge-runtime.js` 管理。
+`driver.js` 管理 Chrome 进程和 CDP 连接，`chatgpt-page.js` 负责 ChatGPT 页面操作和回复完成判定。
+`files.js` 负责只读根目录登记、文件读取和搜索。
+`npm test` 使用假浏览器验证这些模块和插件入口。
 
 从 DSH 卸载：
 

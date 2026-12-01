@@ -37,8 +37,8 @@
   "files": [
     "index.js",
     "files.js",
-    "projects.js",
-    "delegation.js",
+    "bridge-runtime.js",
+    "chatgpt-page.js",
     "client.js",
     "gateway.js",
     "tunnel.js",

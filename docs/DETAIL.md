@@ -14,10 +14,25 @@ A local, read-only MCP endpoint over the folders of one project, with the OAuth 
   `tunnel.js` owns provider selection and child processes; `gateway.js` uses only its `start`, `stop`, and `status` port.
 - **Host tools**: `chatgpt_bridge_status`, `chatgpt_bridge_pairing`, `chatgpt_bridge_rotate_pairing`, `chatgpt_bridge_probe`, `chatgpt_bridge_add_root`.
 
+## Module layout
+
+`index.js` connects the DSH tools, commands, and HTTP/MCP routes to `bridge-runtime.js`, which owns project state, delegation and cancellation, browser ownership, and the MCP call ledger.
+The runtime passes the last MCP activity time to `driver.js`, which manages Chrome and CDP and delegates page interaction and reply completion to `chatgpt-page.js`.
+The browser probe reports the visible stop control, actions on the latest assistant turn, and the current status hint using the same selectors as reply polling.
+
 ## Delegate a task
 
-`chatgpt_bridge_handoff` drives the plugin-owned Chrome window: it puts the brief (task, diff, test output) into the chatgpt.com composer, sends it, waits for stable text with no streaming indicator, and returns the text.
-A total timeout returns `ok: false`, its reason, partial text, and the number of characters read; 12 seconds of stable text while streaming continues does not complete the reply.
+`chatgpt_bridge_handoff` sends the brief (task, diff, test output) through the chatgpt.com composer and waits for the assistant turn that follows the new user turn.
+`chatgpt_bridge_read` collects the latest assistant reply without sending a prompt and accepts optional `conversationUrl` and `timeoutMs` arguments.
+Pass the conversation URL shown after a timeout to recover that exact conversation.
+With no URL, the tool tries the project's saved conversation, then its most recent delegation with a conversation URL, then the current ChatGPT page.
+
+Completion requires streaming to stop and the text to stay stable.
+Visible turn actions confirm the reply after the usual stability period.
+When the page shows a reply without actions, the bridge requires a longer period of stable text and no recent MCP calls.
+Growing reply text or MCP calls can extend the timeout within a fixed cap.
+A timeout returns `ok: false`, any partial text and character count, and the conversation URL and page status when available.
+
 The driver connects over CDP to a separate Chrome process with a dedicated profile that retains the login across browser restarts and plugin reloads.
 It prefers Google Chrome for Testing from the Playwright cache or Applications, then falls back to `/Applications/Google Chrome.app`.
 `config.browser.executablePath` or `DSH_CHATGPT_BRIDGE_BROWSER` overrides automatic detection.
@@ -33,11 +48,12 @@ The optional boolean `includeChanges` makes the tool collect `git diff --no-colo
 The shared brief builder truncates status to 8000 characters, diff to 60000, and test output to 20000.
 When `includeChanges` is true, collected changes replace the optional `diff` argument and the delegation kind is `review`; otherwise it is `tool`.
 
-`chatgpt_bridge_handoff`, `/cg-review`, and `/cg-ask` share one delegation queue.
+`chatgpt_bridge_handoff`, `chatgpt_bridge_read`, `/cg-review`, and `/cg-ask` share one delegation queue.
 The session binding selects the project first, followed by the longest matching cwd workspace or root and the active project.
 The MCP scope follows that project until the handoff finishes, including when it fails, and the last delegated project is saved in `state.json`.
-The tool's DSH abort signal cancels a running handoff or skips its queued turn before any record or browser work starts.
-Running cancellations attempt to stop ChatGPT generation and finish the record with `ok: false`, `cancelled: true`, and an error message; the tool returns the same cancellation fields.
+The DSH abort signal cancels a running delegation or skips its queued turn before any record or browser work starts.
+Cancelling a running handoff attempts to stop ChatGPT generation, while cancelling a read ends only the polling.
+Both tools return `ok: false`, `cancelled: true`, and an error message, and record those fields for running delegations.
 The Host serves the standalone lending desk at `/api/chatgpt-bridge/page/` with its own stylesheet and fixed asset routes.
 `client.js` embeds it in an iframe and sends registered workspace paths, session ids, and titles through `cg:context`, reposting when the session list changes.
 `/status` also provides `sessionTitles` for bound sessions; the lending desk displays the title above the short session id and shows `会话` when no title is available.
@@ -59,11 +75,11 @@ The project page lists registered workspaces, creates and binds new sessions wit
 Session creation requires a workspace registered in DSH; the page subscribes to the current session before starting it, waits up to 15 seconds for a new id, then persists the binding.
 `/cg-use <project>` binds an existing session; cwd inference uses the longest path-boundary match across workspaces and read-only roots.
 
-All three delegation entries read the project's saved conversation URL when their turn in the shared queue starts.
-An explicit `chatgpt_bridge_handoff.conversationUrl` takes priority.
-A completed handoff (`ok: true`) saves `https://chatgpt.com/c/...` or `https://chatgpt.com/g/.../c/...` URLs only if the project still exists, its saved URL matches the starting snapshot, and no conversation reset occurred.
-**换新对话** clears the saved URL immediately and prevents that running handoff from restoring it, including when the starting URL was `null`.
-When no conversation URL is supplied and the browser is on a ChatGPT conversation, the driver opens the ChatGPT home page before sending the brief to start a new conversation.
+Each tool resolves its conversation when its turn in the shared queue starts.
+An explicit `conversationUrl` takes priority.
+A successful handoff or read saves a conversation URL only if the project still exists, its saved URL matches the starting snapshot, and no conversation reset occurred.
+**换新对话** clears the saved URL immediately and prevents a running delegation from restoring it, including when the starting URL was `null`.
+A handoff with no conversation URL opens the ChatGPT home page before sending a brief if the browser is already in a conversation.
 
 `POST /api/chatgpt-bridge/config` accepts these project operations:
 
