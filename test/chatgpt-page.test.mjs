@@ -4,7 +4,7 @@ import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 
 import { createDriver } from '../driver.js'
-import { inspectPage, readReply, runHandoff, runRead, samplePageState, SELECTORS, stopGeneration, waitForReply } from '../chatgpt-page.js'
+import { inspectPage, readReply, runHandoff, runRead, samplePageState, SELECTORS, stopGeneration, waitForComposer, waitForReply } from '../chatgpt-page.js'
 
 // Execute the same page.evaluate callback as the browser against a small DOM fixture.
 function node(tag, attrs = {}, { text = '', hidden = false, children = [] } = {}) {
@@ -157,6 +157,112 @@ test('DOM sampling rejects non-plain evaluate values and falls back to message h
 const existingUrl = 'https://chatgpt.com/g/test/c/existing'
 const answered = (id, text) => article(message(id, [markdown(text)]), button('Copy'))
 
+test('handoff times out a wedged evaluate, clears the timer, and never falls back', { timeout: 1000 }, async (t) => {
+  let rejectRead
+  const pendingRead = new Promise((resolve, reject) => { rejectRead = reject })
+  const page = browserPage(t, { startUrl: existingUrl, evaluate: async () => pendingRead })
+  const evaluate = t.mock.method(page, 'evaluate')
+  const fallback = t.mock.method(page, '$$')
+  const schedule = t.mock.method(globalThis, 'setTimeout')
+  const clear = t.mock.method(globalThis, 'clearTimeout')
+  const controller = new AbortController()
+
+  await assert.rejects(runHandoff(page, {
+    brief: 'task', conversationUrl: existingUrl, pageReadTimeoutMs: 50, signal: controller.signal,
+  }), { message: 'page read timed out after 50ms: evaluate', url: existingUrl })
+
+  assert.equal(evaluate.mock.callCount(), 1)
+  assert.equal(fallback.mock.callCount(), 0)
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0)
+  const timer = schedule.mock.calls.find(({ arguments: args }) => args[1] === 50)
+  assert.ok(timer)
+  assert.ok(clear.mock.calls.some(({ arguments: args }) => args[0] === timer.result))
+  // A result arriving after the deadline must still have a rejection handler.
+  rejectRead(new Error('renderer disconnected late'))
+  await new Promise(setImmediate)
+})
+
+test('handoff rejects a busy page before inserting text', async (t) => {
+  const page = browserPage(t, { startUrl: existingUrl, turns: () => [button('Stop generating')] })
+  page.waitForTimeout = async () => assert.fail('a busy page must fail without polling')
+  await assert.rejects(runHandoff(page, { brief: 'task', conversationUrl: existingUrl }), {
+    message: /chatgpt_bridge_read/,
+    url: existingUrl,
+  })
+  assert.ok(!page.events.some(([event]) => event === 'insert' || event === 'send'))
+})
+
+test('handoff fails within the confirmation window when Enter does not register', async (t) => {
+  const page = browserPage(t, {
+    startUrl: existingUrl, turns: () => [article(user('u1')), answered('a1', 'old answer')],
+  })
+  const evaluate = t.mock.method(page, 'evaluate')
+  page.$ = async () => null
+  await assert.rejects(runHandoff(page, {
+    brief: 'task', conversationUrl: existingUrl, sendConfirmTimeoutMs: 550, timeoutMs: 5000,
+  }), { message: /send did not register/, url: existingUrl })
+  assert.equal(page.events.filter((event) => event === 'Enter').length, 1)
+  assert.equal(evaluate.mock.callCount(), 4)
+  assert.equal(page.now(), 1050)
+})
+
+test('handoff accepts a new user turn from the final confirmation sample after the deadline', async (t) => {
+  const page = browserPage(t, { startUrl: existingUrl, turns: ({ sent, time }) => [
+    article(user('u1')), answered('a1', 'old answer'),
+    ...(sent && time >= 801 ? [article(user('u2')), answered('a2', 'new answer')] : []),
+  ] })
+  const evaluate = page.evaluate
+  page.evaluate = async (callback, arg) => {
+    // The second confirmation sample starts at 750ms and finishes at 801ms, past the 800ms deadline.
+    if (page.now() === 750) await page.waitForTimeout(51)
+    return evaluate(callback, arg)
+  }
+
+  const result = await runHandoff(page, {
+    brief: 'task', conversationUrl: existingUrl, sendConfirmTimeoutMs: 300, timeoutMs: 5000,
+  })
+  assert.equal(result.complete, true)
+  assert.equal(result.answer, 'new answer')
+})
+
+test('handoff reports send confirmation expiry after a healthy slow sample', { timeout: 1000 }, async (t) => {
+  const page = browserPage(t, { turns: () => [article(user('u1')), answered('a1', 'old answer')] })
+  const evaluate = page.evaluate
+  const wait = page.waitForTimeout
+  // Start a final sample with 10ms left on the confirmation clock.
+  page.waitForTimeout = (ms) => wait(ms === 500 ? ms : ms - 10)
+  page.evaluate = async (callback, arg) => {
+    if (page.events.some(([event]) => event === 'send')) {
+      await wait(30)
+    }
+    return evaluate(callback, arg)
+  }
+  await assert.rejects(runHandoff(page, {
+    brief: 'task', sendConfirmTimeoutMs: 120, pageReadTimeoutMs: 200,
+  }), { message: 'send did not register (composer may be busy)' })
+  assert.equal(page.now(), 640)
+})
+
+test('handoff reports the full read timeout for a wedged confirmation sample', { timeout: 1000 }, async (t) => {
+  const page = browserPage(t)
+  const evaluate = page.evaluate
+  page.evaluate = (callback, arg) => page.events.some(([event]) => event === 'send')
+    ? new Promise(() => {})
+    : evaluate(callback, arg)
+
+  await assert.rejects(runHandoff(page, {
+    brief: 'task', sendConfirmTimeoutMs: 20, pageReadTimeoutMs: 50,
+  }), { message: 'page read timed out after 50ms: evaluate' })
+})
+
+test('handoff times out a wedged send button click', { timeout: 1000 }, async (t) => {
+  const page = browserPage(t)
+  page.$ = async () => ({ click: () => new Promise(() => {}) })
+  await assert.rejects(runHandoff(page, {
+    brief: 'task', pageReadTimeoutMs: 50,
+  }), { message: 'page read timed out after 50ms: click (send)' })
+})
+
 test('handoff waits for existing turns to hydrate and never returns their reply', async (t) => {
   const page = browserPage(t, { turns: ({ time, sent }) => [
     ...(time >= 250 ? [article(user('u1'))] : []), ...(time >= 750 ? [answered('a1', 'old answer')] : []),
@@ -170,12 +276,12 @@ test('handoff waits for existing turns to hydrate and never returns their reply'
 })
 
 test('handoff bounds the hydration wait and skips it when only fallback handles are available', async (t) => {
-  const pending = browserPage(t)
+  const pending = browserPage(t, { turns: ({ sent }) => sent ? [article(user('u'))] : [] })
   await runHandoff(pending, { brief: 'task', conversationUrl: existingUrl, composerTimeoutMs: 300, timeoutMs: 1 })
   assert.deepEqual(pending.events.find(([name]) => name === 'insert'), ['insert', 'task', 300])
   t.mock.reset()
   const fallback = browserPage(t, { evaluate: async () => 'GPT-5.2' })
-  fallback.$$ = async () => []
+  fallback.$$ = async () => fallback.events.some(([event]) => event === 'send') ? [{ innerText: async () => 'answer' }] : []
   const lookup = fallback.$
   fallback.$ = async (selector) => selector.includes('stop-button') ? null : lookup(selector)
   await runHandoff(fallback, { brief: 'task', conversationUrl: existingUrl, timeoutMs: 1 })
@@ -184,25 +290,61 @@ test('handoff bounds the hydration wait and skips it when only fallback handles 
 
 test('handoff collects a reply after an increased user count or a changed last user id', async (t) => {
   for (const replace of [false, true]) {
-    const page = browserPage(t, { startUrl: existingUrl, turns: ({ sent }) => [
-      ...(!sent || !replace ? [article(user('u1')), answered('a1', 'old answer')] : []),
-      ...(sent ? [article(user('u2')), answered('a2', 'new answer')] : []),
-    ] })
+    const page = browserPage(t, { startUrl: existingUrl, turns: ({ sent, time }) => {
+      const registered = sent && (!replace || time >= 750)
+      return [
+        ...(!registered || !replace ? [article(user('u1')), answered('a1', 'old answer')] : []),
+        ...(registered ? [article(user('u2')), answered('a2', 'new answer')] : []),
+      ]
+    } })
     const result = await runHandoff(page, { brief: 'task', conversationUrl: existingUrl, timeoutMs: 5000 })
     assert.equal(result.complete, true)
     assert.equal(result.answer, 'new answer')
+    assert.equal(page.now(), replace ? 5550 : 5300)
     t.mock.reset()
   }
 })
 
-test('handoff without user markers requires both an increased assistant count and a new assistant id', async (t) => {
+test('handoff does not confirm sending from assistant turns alone in a DOM sample', async (t) => {
+  const page = browserPage(t, { startUrl: existingUrl, turns: ({ sent }) => [
+    answered('a1', 'old answer'), ...(sent ? [answered('a2', 'new answer')] : []),
+  ] })
+  await assert.rejects(runHandoff(page, {
+    brief: 'task', conversationUrl: existingUrl, sendConfirmTimeoutMs: 75,
+  }), /send did not register/)
+})
+
+test('handoff does not confirm sending when an existing user turn gains an id', async (t) => {
+  const page = browserPage(t, { turns: ({ sent }) => [
+    article(user(sent ? 'u1' : undefined)), answered('a1', 'old answer'),
+  ] })
+  await assert.rejects(runHandoff(page, {
+    brief: 'task', sendConfirmTimeoutMs: 120, timeoutMs: 100,
+  }), /send did not register/)
+})
+
+for (const operation of ['handoff', 'read']) {
+  test(`${operation} preserves a collected reply when model detection times out`, { timeout: 1000 }, async (t) => {
+    const turns = [article(user('u1')), answered('a1', 'answer')]
+    const page = browserPage(t, { turns: ({ sent }) => sent || operation === 'read' ? turns : [] })
+    const evaluate = page.evaluate
+    page.evaluate = (callback, arg) => arg ? evaluate(callback, arg) : new Promise(() => {})
+    const run = operation === 'handoff' ? runHandoff : runRead
+    const reply = await run(page, { brief: 'task', timeoutMs: 5000, pageReadTimeoutMs: 50 })
+    assert.equal(reply.complete, true)
+    assert.equal(reply.text, 'answer')
+    assert.equal(reply.model, '')
+  })
+}
+
+test('readReply without user markers requires both an increased assistant count and a new assistant id', async (t) => {
   for (const sameId of [true, false]) {
-    const page = browserPage(t, { startUrl: existingUrl, turns: ({ sent }) => [
-      answered('a1', 'old answer'), ...(sent ? [answered(sameId ? 'a1' : 'a2', 'new answer')] : []),
+    const page = browserPage(t, { startUrl: existingUrl, turns: () => [
+      answered('a1', 'old answer'), answered(sameId ? 'a1' : 'a2', 'new answer'),
     ] })
-    const result = await runHandoff(page, { brief: 'task', conversationUrl: existingUrl, timeoutMs: 5000 })
+    const result = await readReply(page, { kind: 'dom', userCount: 0, assistantCount: 1, lastAssistantId: 'a1' }, 5000)
     assert.equal(result.complete, !sameId)
-    assert.equal(result.answer, sameId ? '' : 'new answer')
+    assert.equal(result.text, sameId ? '' : 'new answer')
     t.mock.reset()
   }
 })
@@ -239,6 +381,23 @@ test('runRead reports missing conversations and checks login after navigation', 
   const page = browserPage(t, { startUrl: 'about:blank' })
   await assert.rejects(runRead(page), /当前没有可读取的 ChatGPT 对话/)
   await assert.rejects(runRead(page, { conversationUrl: 'https://chatgpt.com/auth/login' }), /还没登录 ChatGPT/)
+})
+
+test('runRead reports timeouts from both fallback queries with the conversation URL', { timeout: 1000 }, async (t) => {
+  const pending = new Promise(() => {})
+  const page = browserPage(t, { startUrl: existingUrl, evaluate: async () => 'GPT-5.2' })
+  page.$$ = () => pending
+  page.$ = () => assert.fail('stop lookup must not run after the assistant lookup times out')
+
+  await assert.rejects(runRead(page, { pageReadTimeoutMs: 50 }), {
+    message: 'page read timed out after 50ms: $$ (assistant)', url: existingUrl,
+  })
+
+  page.$$ = async () => []
+  page.$ = () => pending
+  await assert.rejects(runRead(page, { pageReadTimeoutMs: 50 }), {
+    message: 'page read timed out after 50ms: $ (stop)', url: existingUrl,
+  })
 })
 
 test('aborting read-only polling leaves chat generation running', async (t) => {
@@ -408,7 +567,7 @@ function fakePage({ stopVisible = true, clickError = false, onComposer, onKey, o
       async press(key) { events.push(key); onKey?.(key) },
       async insertText(text) { events.push(['insert', text]) },
     },
-    async $$(selector) { return [] },
+    async $$() { return events.includes('send') ? [{ innerText: async () => '回复' }] : [] },
     async $(selector) {
       if (selector.includes('send-button')) {
         onSendLookup?.()
@@ -451,6 +610,20 @@ test('stopGeneration swallows click errors', async () => {
   assert.equal(await stopGeneration(fakePage({ clickError: true })), false)
 })
 
+test('stopGeneration returns false promptly when stop visibility hangs', { timeout: 1000 }, async () => {
+  const page = fakePage({ stopVisible: () => new Promise(() => {}) })
+  const started = performance.now()
+  assert.equal(await stopGeneration(page, { waitMs: 5000, pageReadTimeoutMs: 50 }), false)
+  assert.ok(performance.now() - started < 500, 'stop visibility must be bounded by the page read timeout')
+})
+
+test('stopGeneration returns false when the stop click hangs', { timeout: 1000 }, async () => {
+  const page = fakePage()
+  const locator = page.locator
+  page.locator = (selector) => Object.assign(locator(selector), { click: () => new Promise(() => {}) })
+  assert.equal(await stopGeneration(page, { pageReadTimeoutMs: 50 }), false)
+})
+
 test('stopGeneration waits for a stop button that appears after several polls', async (t) => {
   let polls = 0
   const page = fakePage({ stopVisible: () => polls >= 3 })
@@ -470,6 +643,63 @@ test('stopGeneration returns false after waitMs when the button never appears', 
   const elapsed = performance.now() - started
   assert.ok(elapsed >= 18 && elapsed < 220, `expected roughly 20ms, got ${elapsed}ms`)
   assert.deepEqual(page.events, [])
+})
+
+test('waitForComposer aborts promptly during a pending visibility read', { timeout: 1000 }, async () => {
+  const controller = new AbortController()
+  const page = fakePage()
+  const locator = page.locator
+  let beginRead
+  const reading = new Promise((resolve) => { beginRead = resolve })
+  page.locator = (selector) => Object.assign(locator(selector), {
+    isVisible() {
+      assert.equal(selector, SELECTORS.composer)
+      beginRead()
+      return new Promise(() => {})
+    },
+  })
+  const rejected = assert.rejects(waitForComposer(page, {
+    signal: controller.signal, pageReadTimeoutMs: 5000,
+  }), cancelled())
+  await reading
+  const started = performance.now()
+  controller.abort()
+  await rejected
+  assert.ok(performance.now() - started < 500, 'abort must interrupt the pending visibility read')
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0)
+})
+
+for (const [run, stalledSelector, label] of [
+  [runHandoff, SELECTORS.composer, 'composer'],
+  [runRead, SELECTORS.loginButton, 'login button'],
+]) {
+  test(`${run.name} reports a wedged ${label} visibility read`, { timeout: 1000 }, async () => {
+    const page = fakePage()
+    const locator = page.locator
+    page.locator = (selector) => Object.assign(locator(selector), {
+      isVisible: () => selector === stalledSelector ? new Promise(() => {}) : false,
+    })
+    await assert.rejects(run(page, {
+      brief: 'task', conversationUrl: page.url(), pageReadTimeoutMs: 50,
+    }), { message: `page read timed out after 50ms: isVisible (${label})` })
+  })
+}
+
+test('handoff confirms a fallback send from streaming before an assistant turn appears', async (t) => {
+  let time = 0
+  t.mock.method(Date, 'now', () => time)
+  const page = fakePage()
+  const lookup = page.$
+  page.$ = (selector) => selector === SELECTORS.stop
+    ? Promise.resolve(page.events.includes('send') ? {} : null)
+    : lookup(selector)
+  page.$$ = async () => []
+  page.waitForTimeout = async (ms) => { time += ms }
+
+  const result = await runHandoff(page, { brief: 'task', sendConfirmTimeoutMs: 120, timeoutMs: 100 })
+  assert.equal(result.streaming, true)
+  assert.equal(result.text, '')
+  assert.equal(time, 600)
 })
 
 test('cancelling immediately after send waits for a late stop button', async () => {
@@ -531,13 +761,12 @@ test('aborting just before send does not click send', async (t) => {
 for (const complete of [true, false]) {
   test(`runHandoff preserves main's reply result with complete=${complete}`, async (t) => {
     let time = 0
-    let samples = 0
     t.mock.method(Date, 'now', () => time)
     const page = fakePage()
     page.waitForTimeout = async (ms) => { time += ms }
-    page.$$ = async () => ++samples === 1 ? [] : [{ innerText: async () => '回复' }]
     const lookup = page.$
-    page.$ = async (selector) => selector.includes('stop-button') ? (complete ? null : {}) : lookup(selector)
+    page.$ = async (selector) => selector.includes('stop-button')
+      ? (!complete && page.events.includes('send') ? {} : null) : lookup(selector)
     page.evaluate = async () => 'GPT-5.2'
     // Exercise the signal-aware wait even when this handoff is not cancelled.
     const controller = new AbortController()
@@ -556,18 +785,29 @@ for (const complete of [true, false]) {
   })
 }
 
-test('aborting during a reply sample stops generation instead of completing the reply', async (t) => {
+test('aborting a wedged reply sample stops generation and removes its abort listener', { timeout: 1000 }, async (t) => {
   const controller = new AbortController()
   const page = fakePage()
+  const lookup = page.$$
   let reads = 0
+  let beginRead
+  const reading = new Promise((resolve) => { beginRead = resolve })
   page.waitForTimeout = async () => {}
   page.$$ = async () => {
-    if (++reads > 1) controller.abort('已取消：读取时停止')
-    return []
+    if (++reads <= 2) return lookup()
+    beginRead()
+    return new Promise(() => {})
   }
   t.after(() => page.cleanup())
-  await assert.rejects(runHandoff(page, { brief: '任务', signal: controller.signal }), cancelled('已取消：读取时停止'))
+  const rejected = assert.rejects(
+    runHandoff(page, { brief: '任务', signal: controller.signal }),
+    cancelled('已取消：读取时停止'),
+  )
+  await reading
+  controller.abort('已取消：读取时停止')
+  await rejected
   assert.ok(page.events.indexOf('stop') > page.events.indexOf('send'))
+  assert.equal(page.events.filter((event) => event === 'stop').length, 1)
   assert.equal(getEventListeners(controller.signal, 'abort').length, 0)
 })
 

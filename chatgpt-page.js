@@ -6,6 +6,9 @@ const USER = '[data-message-author-role="user"]'
 const ASSISTANT_ROLE = '[data-message-author-role="assistant"]'
 const ASSISTANT_PROSE = '[data-markdown-text-style="assistant-message"]'
 const PROMPT_TEXTAREA = '#prompt-textarea'
+const PAGE_READ_TIMEOUT_MS = 15000
+const SEND_CONFIRM_TIMEOUT_MS = 10000
+const SEND_CONFIRM_POLL_MS = 250
 
 export const SELECTORS = Object.freeze({
   composer: `${PROMPT_TEXTAREA}, div[contenteditable="true"]`,
@@ -88,13 +91,13 @@ export function checkAborted(signal) {
   if (signal?.aborted) throw cancellationError(signal)
 }
 
-export async function stopGeneration(page, { waitMs = 0, intervalMs = 250 } = {}) {
+export async function stopGeneration(page, { waitMs = 0, intervalMs = 250, pageReadTimeoutMs } = {}) {
   try {
     const button = page.locator(SELECTORS.stop).filter({ visible: true }).first()
     const started = Date.now()
     while (true) {
-      if (await button.isVisible()) {
-        await button.click()
+      if (await withPageReadTimeout(() => button.isVisible(), 'isVisible (stop)', pageReadTimeoutMs)) {
+        await withPageReadTimeout(() => button.click(), 'click (stop)', pageReadTimeoutMs)
         return true
       }
       const remaining = waitMs - (Date.now() - started)
@@ -121,30 +124,51 @@ async function waitForReplyPoll(page, ms, signal) {
   }
 }
 
-export async function waitForComposer(page, { timeoutMs = 20000, intervalMs = 250 } = {}) {
+export async function waitForComposer(page, { timeoutMs = 20000, intervalMs = 250, pageReadTimeoutMs, signal } = {}) {
   const composer = page.locator(SELECTORS.composer).filter({ visible: true }).first()
   const loginButton = page.locator(SELECTORS.loginButton).filter({ visible: true }).first()
   const started = Date.now()
   while (true) {
+    checkAborted(signal)
     const url = new URL(page.url())
     if (url.hostname === 'auth.openai.com' || (url.hostname === 'chatgpt.com' && /\/auth\/login|\/auth\/0/.test(url.pathname))) {
       throw new Error('还没登录 ChatGPT：先执行 chatgpt_bridge_browser(action="login") 在弹出的窗口里登录一次')
     }
-    if (await composer.isVisible()) return composer
-    if (await loginButton.isVisible()) {
+    if (await withPageReadTimeout(() => composer.isVisible(), 'isVisible (composer)', pageReadTimeoutMs, signal)) return composer
+    if (await withPageReadTimeout(() => loginButton.isVisible(), 'isVisible (login button)', pageReadTimeoutMs, signal)) {
       throw new Error('还没登录 ChatGPT：先执行 chatgpt_bridge_browser(action="login") 在弹出的窗口里登录一次')
     }
     const remaining = timeoutMs - (Date.now() - started)
     if (remaining <= 0) {
       throw new Error(`页面没加载出输入框（等了 ${timeoutMs / 1000} 秒）：${page.url()}。可以先 chatgpt_bridge_browser(action="probe") 看看页面状态`)
     }
-    await page.waitForTimeout(Math.min(intervalMs, remaining))
+    await waitForReplyPoll(page, Math.min(intervalMs, remaining), signal)
   }
 }
 
-export const detectModel = async (page) => {
+async function withPageReadTimeout(read, operation, timeoutMs = PAGE_READ_TIMEOUT_MS, signal) {
+  checkAborted(signal)
+  let timer
+  let onAbort
+  const interrupted = new Promise((resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`page read timed out after ${timeoutMs}ms: ${operation}`)), timeoutMs)
+    onAbort = () => reject(cancellationError(signal))
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+  try {
+    return await Promise.race([interrupted, Promise.resolve().then(read)])
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', onAbort)
+  }
+}
+
+export const detectModel = async (page, { pageReadTimeoutMs, signal } = {}) => {
   if (typeof page.evaluate !== 'function') return ''
-  const text = await page.evaluate(() => document.body.innerText.slice(0, 6000)).catch(() => '')
+  const text = await withPageReadTimeout(
+    () => page.evaluate(() => document.body.innerText.slice(0, 6000)).catch(() => ''),
+    'evaluate (model)', pageReadTimeoutMs, signal,
+  )
   if (typeof text !== 'string') return ''
   const match = text.match(/GPT-[\w.\s-]{2,18}|o\d[\w.-]{0,8}/)
   return match ? match[0].trim() : ''
@@ -230,35 +254,54 @@ function inspectConversation({ selectors, view }) {
   }
 }
 
-export async function samplePageState(page) {
+export async function samplePageState(page, { pageReadTimeoutMs = PAGE_READ_TIMEOUT_MS, signal } = {}) {
+  const read = (operation, fn) => withPageReadTimeout(fn, operation, pageReadTimeoutMs, signal)
   if (typeof page.evaluate === 'function') {
-    let state
-    try {
-      state = await page.evaluate(inspectConversation, { selectors: SELECTORS })
-    } catch {}
+    const state = await read('evaluate', () => page.evaluate(inspectConversation, { selectors: SELECTORS }))
     if (state?.kind === 'dom' && (Object.getPrototypeOf(state) === Object.prototype || Object.getPrototypeOf(state) === null)) {
       return state
     }
   }
-  const messages = await page.$$(SELECTORS.assistant)
-  const streaming = Boolean(await page.$(SELECTORS.stop).catch(() => null))
+  const messages = await read('$$ (assistant)', () => page.$$(SELECTORS.assistant))
+  const streaming = Boolean(await read('$ (stop)', () => page.$(SELECTORS.stop).catch(() => null)))
   return { kind: 'fallback', messages, streaming }
 }
 
-async function waitForHydratedTurns(page, timeoutMs, signal) {
+async function waitForHydratedTurns(page, timeoutMs, { pageReadTimeoutMs, signal }) {
   const deadline = Date.now() + timeoutMs
   let previous
   let stableSince
   while (Date.now() < deadline) {
-    checkAborted(signal)
-    const state = await samplePageState(page)
-    if (state.kind !== 'dom') return
+    const state = await samplePageState(page, { pageReadTimeoutMs, signal })
+    if (state.kind !== 'dom' || state.lastAssistantStreaming) return
     const sampledAt = Date.now()
     if (state.userCount !== previous?.userCount || state.assistantCount !== previous?.assistantCount) stableSince = sampledAt
     if (state.userCount + state.assistantCount > 0 && sampledAt - stableSince >= 500) return
     previous = state
     if (sampledAt < deadline) await waitForReplyPoll(page, Math.min(250, deadline - sampledAt), signal)
   }
+}
+
+function hasNewUser(current, anchor) {
+  return current.userCount > anchor.userCount ||
+    Boolean(anchor.lastUserId && current.lastUserId && current.lastUserId !== anchor.lastUserId)
+}
+
+async function waitForSendConfirmation(page, anchor, timeoutMs, { pageReadTimeoutMs, signal }) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const current = await samplePageState(page, { pageReadTimeoutMs, signal })
+    if (anchor.kind === 'fallback') {
+      const count = current.kind === 'fallback' ? current.messages.length : current.assistantCount
+      if (count > anchor.previousCount || (current.kind === 'fallback' && current.streaming === true)) return
+    } else if (current.kind === 'dom' && hasNewUser(current, anchor)) {
+      return
+    }
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) break
+    await waitForReplyPoll(page, Math.min(SEND_CONFIRM_POLL_MS, remaining), signal)
+  }
+  throw new Error('send did not register (composer may be busy)')
 }
 
 function withConversationUrl(page, error) {
@@ -269,6 +312,7 @@ function withConversationUrl(page, error) {
 
 export const runHandoff = async (page, {
   brief, conversationUrl, timeoutMs = 240000, composerTimeoutMs = 20000, signal,
+  pageReadTimeoutMs, sendConfirmTimeoutMs = SEND_CONFIRM_TIMEOUT_MS,
   lastActivityAt, activityGraceMs, maxTimeoutMs,
 }) => {
   checkAborted(signal)
@@ -279,37 +323,44 @@ export const runHandoff = async (page, {
   if (navigate) {
     await page.goto(target, { waitUntil: 'domcontentloaded' })
   }
-  const composer = await waitForComposer(page, { timeoutMs: composerTimeoutMs })
-  checkAborted(signal)
-  if (navigate && isConversationUrl(target)) await waitForHydratedTurns(page, Math.min(5000, composerTimeoutMs), signal)
-
-  checkAborted(signal)
+  const readOptions = { pageReadTimeoutMs, signal }
+  const composer = await waitForComposer(page, { timeoutMs: composerTimeoutMs, ...readOptions })
+  let submitted = false
   try {
-    await composer.click()
-  } catch (error) {
-    if (typeof composer.focus !== 'function') throw error
-    await composer.focus()
-  }
-  await page.keyboard.press('Meta+A').catch(() => {})
-  await page.keyboard.press('Backspace').catch(() => {})
-  checkAborted(signal)
-  const before = await samplePageState(page)
-  const { kind, userCount, assistantCount, lastUserId, lastAssistantId } = before
-  const anchor = kind === 'dom'
-    ? { kind, userCount, assistantCount, lastUserId, lastAssistantId }
-    : { kind, previousCount: before.messages.length }
-  checkAborted(signal)
-  await page.keyboard.insertText(brief)
-  await page.waitForTimeout(500)
+    checkAborted(signal)
+    if (navigate && isConversationUrl(target)) await waitForHydratedTurns(page, Math.min(5000, composerTimeoutMs), readOptions)
+    const before = await samplePageState(page, readOptions)
+    const { kind, userCount, assistantCount, lastUserId, lastAssistantId } = before
+    if (kind === 'dom' ? before.lastAssistantStreaming : before.streaming) {
+      throw new Error('ChatGPT 正在生成回复，请先用 chatgpt_bridge_read 读取当前回复')
+    }
+    const anchor = kind === 'dom'
+      ? { kind, userCount, assistantCount, lastUserId, lastAssistantId }
+      : { kind, previousCount: before.messages.length }
 
-  const sendButton = await page.$(SELECTORS.send)
-  checkAborted(signal)
-  if (sendButton) await sendButton.click()
-  else await page.keyboard.press('Enter')
+    checkAborted(signal)
+    try {
+      await composer.click()
+    } catch (error) {
+      if (typeof composer.focus !== 'function') throw error
+      await composer.focus()
+    }
+    await page.keyboard.press('Meta+A').catch(() => {})
+    await page.keyboard.press('Backspace').catch(() => {})
+    checkAborted(signal)
+    await page.keyboard.insertText(brief)
+    await page.waitForTimeout(500)
 
-  try {
-    const reply = await readReply(page, anchor, timeoutMs, Date.now, signal, { lastActivityAt, activityGraceMs, maxTimeoutMs })
-    const model = await detectModel(page)
+    const sendButton = await withPageReadTimeout(() => page.$(SELECTORS.send), '$ (send)', pageReadTimeoutMs, signal)
+    checkAborted(signal)
+    // Let an in-flight click report success so cancellation can stop the submitted turn.
+    if (sendButton) await withPageReadTimeout(() => sendButton.click(), 'click (send)', pageReadTimeoutMs)
+    else await page.keyboard.press('Enter')
+    submitted = true
+
+    await waitForSendConfirmation(page, anchor, sendConfirmTimeoutMs, readOptions)
+    const reply = await readReply(page, anchor, timeoutMs, Date.now, signal, { pageReadTimeoutMs, lastActivityAt, activityGraceMs, maxTimeoutMs })
+    const model = await detectModel(page, readOptions).catch(() => '')
     checkAborted(signal)
     return {
       ...reply,
@@ -319,8 +370,8 @@ export const runHandoff = async (page, {
       model,
     }
   } catch (error) {
-    if (signal?.aborted) {
-      await stopGeneration(page, { waitMs: 5000 })
+    if (submitted && signal?.aborted) {
+      await stopGeneration(page, { waitMs: 5000, pageReadTimeoutMs })
       throw withConversationUrl(page, cancellationError(signal))
     }
     throw withConversationUrl(page, error)
@@ -329,6 +380,7 @@ export const runHandoff = async (page, {
 
 export async function runRead(page, {
   conversationUrl, timeoutMs = 240000, composerTimeoutMs = 20000, signal,
+  pageReadTimeoutMs,
   lastActivityAt, activityGraceMs, maxTimeoutMs,
 } = {}) {
   checkAborted(signal)
@@ -340,9 +392,9 @@ export async function runRead(page, {
       throw new Error('当前没有可读取的 ChatGPT 对话，请传入 conversationUrl 或先发起一次委托')
     }
     reachedPage = true
-    await waitForComposer(page, { timeoutMs: composerTimeoutMs })
-    const reply = await readReply(page, 0, timeoutMs, Date.now, signal, { lastActivityAt, activityGraceMs, maxTimeoutMs })
-    const model = await detectModel(page)
+    await waitForComposer(page, { timeoutMs: composerTimeoutMs, pageReadTimeoutMs, signal })
+    const reply = await readReply(page, 0, timeoutMs, Date.now, signal, { pageReadTimeoutMs, lastActivityAt, activityGraceMs, maxTimeoutMs })
+    const model = await detectModel(page, { pageReadTimeoutMs, signal }).catch(() => '')
     checkAborted(signal)
     return { ...reply, answer: reply.text, url: page.url(), characters: reply.text.length, model }
   } catch (error) {
@@ -353,6 +405,7 @@ export async function runRead(page, {
 
 export function readReply(page, anchor, timeoutMs, now = Date.now, signal, options) {
   const previousCount = typeof anchor === 'number' ? anchor : anchor.previousCount
+  const pageReadTimeoutMs = options?.pageReadTimeoutMs
   return waitForReply({
     ...options,
     timeoutMs,
@@ -360,18 +413,20 @@ export function readReply(page, anchor, timeoutMs, now = Date.now, signal, optio
     signal,
     wait: (ms) => waitForReplyPoll(page, ms, signal),
     sample: async () => {
-      const current = await samplePageState(page)
+      const current = await samplePageState(page, { pageReadTimeoutMs, signal })
       if (current.kind === 'fallback') {
         const { messages, streaming } = current
         const text = previousCount !== undefined && messages.length > previousCount
-          ? (await messages.at(-1).innerText().catch(() => '')).trim()
+          ? (await withPageReadTimeout(
+            () => messages.at(-1).innerText().catch(() => ''), 'innerText (assistant)', pageReadTimeoutMs, signal,
+          )).trim()
           : ''
         return { text, streaming }
       }
-      const { userCount, assistantCount, lastUserId, lastAssistantId, statusHint } = current
+      const { userCount, assistantCount, lastAssistantId, statusHint } = current
       const streaming = current.lastAssistantStreaming
       if (anchor.kind === 'dom') {
-        const newUser = userCount > anchor.userCount || (anchor.lastUserId && lastUserId && lastUserId !== anchor.lastUserId)
+        const newUser = hasNewUser(current, anchor)
         if (newUser && current.assistantAfterLastUser) return { ...current.assistantAfterLastUser, statusHint }
         const newAssistant = assistantCount > anchor.assistantCount && (!anchor.lastAssistantId || lastAssistantId !== anchor.lastAssistantId)
         if (userCount > 0 || !newAssistant) return { text: '', streaming, statusHint }
